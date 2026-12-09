@@ -1,0 +1,1368 @@
+-- systems/lives_run.lua
+-- Nucleo Non-Stop (Fase 3.5):
+-- Flujo Hub <-> Semilla con reconstruccion diferida de 2 frames, interaccion [B] sin punetazo,
+-- camara de dialogo y muestra de 1.5s, proteccion de canon vanilla, entrega de estrellas al
+-- cerrar dialogo, dialogo + musica SEQ_EVENT_BOSS de jefes, zonas de viento y comando /arch.
+
+local M = {}
+
+local PRNGMod    = nil
+local Storage    = nil
+local Net        = nil
+local Objects    = nil
+local Biomes     = nil
+local Topos      = nil
+local WorldGen   = nil
+local Archetypes = nil
+local Npcs       = nil
+local Hub        = nil
+
+local localRoundId         = -1
+local pendingRebuildFrames = 0
+local warpCooldown         = 0
+local spawned100Star       = false
+local spawnedRedStar       = false
+local spawnedSecretStar    = false
+local spawnedMasterStar    = false
+
+-- Rastreo de ultima semilla para opacidad progresiva al salir
+local lastPlayedSeed       = nil
+local lastPlayedWasSeed    = false
+local lastPlayedOverride   = false
+
+-- Estado de camara de dialogo y recompensas diferidas al cierre del dialogo
+local dialogueCamTarget     = nil -- Objeto (NPC o stand-in de Jefe) enfocado durante el dialogo
+local pendingDialogueAction = nil -- { isBossIntro, npcId, awardStarId, rewardCoins }
+local previewWasActive      = false
+
+M.bannerText            = ""
+M.bannerTimer           = 0
+M.sessionStars          = 0
+M.localLives            = 4
+M.localDebugHud         = false
+M.lastExtractionSummary = nil
+M.extractionTimer       = 0
+
+-- Callbacks registrados por ui/hud_menus.lua
+M.uiCallbacks = {
+    openJournal     = nil,
+    toggleJournal   = nil,
+    openDialogue    = nil,
+    closeAllMenus   = nil,
+    handleMenuInput = nil,
+}
+
+local function noop_setup(_) end
+
+function M.show_banner(msg, ticks)
+    M.bannerText  = msg
+    M.bannerTimer = ticks or 90
+end
+
+local function lerp(a, b, t)
+    return a + (b - a) * t
+end
+
+local function get_spawn_slot_pos(playerIndex)
+    local angle = (playerIndex / 8.0) * math.pi * 2.0
+    local r = (playerIndex == 0) and 0 or 140
+    return math.cos(angle) * r, 40, math.sin(angle) * r
+end
+
+local function is_in_cannon_state(m)
+    if not m then return false end
+    if m.action == ACT_IN_CANNON or m.action == ACT_SHOT_FROM_CANNON then
+        return true
+    end
+    local c = m.area and m.area.camera
+    if c and CAMERA_MODE_INSIDE_CANNON and c.mode == CAMERA_MODE_INSIDE_CANNON then
+        return true
+    end
+    return false
+end
+
+local function reset_player_camera(m)
+    local c = m.area and m.area.camera or nil
+    local defMode = CAMERA_MODE_8_DIRECTIONS
+    if c then
+        if c.defMode ~= 0 then
+            defMode = c.defMode
+        end
+        c.cutscene = 0
+        c.mode = defMode
+        if set_camera_mode then
+            set_camera_mode(c, defMode, 1)
+        end
+        if reset_camera then
+            reset_camera(c)
+        end
+    end
+    if gLakituState then
+        gLakituState.mode = defMode
+        gLakituState.defMode = defMode
+    end
+    if m.statusForCamera then
+        m.statusForCamera.cameraEvent = 0
+    end
+end
+
+-- Acercamiento suave de camara durante dialogos (estilo SM64 vanilla)
+local function update_dialogue_camera(m, targetObj)
+    if not gLakituState or not m or not targetObj or targetObj.activeFlags == ACTIVE_FLAG_DEACTIVATED then
+        return
+    end
+    local midX = (m.pos.x + targetObj.oPosX) * 0.5
+    local midY = (m.pos.y + targetObj.oPosY) * 0.5 + 105
+    local midZ = (m.pos.z + targetObj.oPosZ) * 0.5
+
+    local dx = targetObj.oPosX - m.pos.x
+    local dz = targetObj.oPosZ - m.pos.z
+    local len = math.sqrt(dx * dx + dz * dz)
+    local nx, nz
+    if len > 1 then
+        -- Camara ligeramente de lado y detras del hombro de Mario mirando hacia el NPC/Jefe
+        local ux, uz = dx / len, dz / len
+        local sx, sz = -uz, ux
+        nx = -ux * 0.72 + sx * 0.69
+        nz = -uz * 0.72 + sz * 0.69
+    else
+        local rad = (m.faceAngle.y / 32768.0) * math.pi
+        nx, nz = -math.sin(rad), -math.cos(rad)
+    end
+
+    local desiredPosX = midX + nx * 390
+    local desiredPosY = midY + 115
+    local desiredPosZ = midZ + nz * 390
+
+    gLakituState.goalPos.x   = lerp(gLakituState.pos.x,   desiredPosX, 0.22)
+    gLakituState.goalPos.y   = lerp(gLakituState.pos.y,   desiredPosY, 0.22)
+    gLakituState.goalPos.z   = lerp(gLakituState.pos.z,   desiredPosZ, 0.22)
+    gLakituState.pos.x       = gLakituState.goalPos.x
+    gLakituState.pos.y       = gLakituState.goalPos.y
+    gLakituState.pos.z       = gLakituState.goalPos.z
+
+    gLakituState.goalFocus.x = lerp(gLakituState.focus.x, midX, 0.26)
+    gLakituState.goalFocus.y = lerp(gLakituState.focus.y, midY, 0.26)
+    gLakituState.goalFocus.z = lerp(gLakituState.focus.z, midZ, 0.26)
+    gLakituState.focus.x     = gLakituState.goalFocus.x
+    gLakituState.focus.y     = gLakituState.goalFocus.y
+    gLakituState.focus.z     = gLakituState.goalFocus.z
+end
+
+-- Muestra de camara de 1.5s hacia la estrella temporal al presionar el interruptor
+local function update_preview_camera(m, pv)
+    if not gLakituState or not m or not pv then return end
+    local dx = m.pos.x - pv.x
+    local dz = m.pos.z - pv.z
+    local len = math.sqrt(dx * dx + dz * dz)
+    local ux = (len > 1) and (dx / len) or 0
+    local uz = (len > 1) and (dz / len) or 1
+
+    local desiredPosX = pv.x + ux * 680
+    local desiredPosY = pv.y + 240
+    local desiredPosZ = pv.z + uz * 680
+
+    gLakituState.goalPos.x   = lerp(gLakituState.pos.x,   desiredPosX, 0.18)
+    gLakituState.goalPos.y   = lerp(gLakituState.pos.y,   desiredPosY, 0.18)
+    gLakituState.goalPos.z   = lerp(gLakituState.pos.z,   desiredPosZ, 0.18)
+    gLakituState.pos.x       = gLakituState.goalPos.x
+    gLakituState.pos.y       = gLakituState.goalPos.y
+    gLakituState.pos.z       = gLakituState.goalPos.z
+
+    gLakituState.goalFocus.x = lerp(gLakituState.focus.x, pv.x, 0.24)
+    gLakituState.goalFocus.y = lerp(gLakituState.focus.y, pv.y, 0.24)
+    gLakituState.goalFocus.z = lerp(gLakituState.focus.z, pv.z, 0.24)
+    gLakituState.focus.x     = gLakituState.goalFocus.x
+    gLakituState.focus.y     = gLakituState.goalFocus.y
+    gLakituState.focus.z     = gLakituState.goalFocus.z
+end
+
+-- Acomoda a Mario suavemente mirando al interlocutor (sin lanzar punetazo)
+local function face_mario_toward(m, targetObj)
+    if not m or not targetObj then return end
+    local dx = targetObj.oPosX - m.pos.x
+    local dz = targetObj.oPosZ - m.pos.z
+    local yaw = PRNGMod.wrap_s16(atan2s(dz, dx))
+    m.faceAngle.y = yaw
+    m.intendedYaw = yaw
+    m.forwardVel  = 0
+    m.vel.x       = 0
+    m.vel.z       = 0
+    if (m.action & ACT_FLAG_AIR) == 0 and (m.action & ACT_FLAG_SWIMMING) == 0 then
+        set_mario_action(m, ACT_IDLE, 0)
+    end
+end
+
+local function clear_active_caps(m)
+    if not m then return end
+    m.flags = m.flags & ~(MARIO_WING_CAP | MARIO_METAL_CAP | MARIO_VANISH_CAP)
+    m.capTimer = 0
+    if stop_cap_music then
+        stop_cap_music()
+    end
+end
+
+local function is_death_action(action)
+    return action == ACT_STANDING_DEATH
+        or action == ACT_DEATH_ON_BACK
+        or action == ACT_DEATH_ON_STOMACH
+        or action == ACT_DEATH_EXIT
+        or action == ACT_QUICKSAND_DEATH
+end
+
+function M.teleport_to_spawn(m)
+    local sx, sy, sz = get_spawn_slot_pos(m.playerIndex)
+    m.pos.x = sx
+    m.pos.y = sy
+    m.pos.z = sz
+    m.peakHeight = sy
+    m.vel.x = 0
+    m.vel.y = 0
+    m.vel.z = 0
+    m.forwardVel = 0
+    m.hurtCounter = 0
+    m.healCounter = 0
+    m.invincTimer = 30
+    m.health = 0x880
+    set_mario_action(m, ACT_IDLE, 0)
+    reset_player_camera(m)
+end
+
+local function generate_random_seed()
+    local cur = math.floor(tonumber(gGlobalSyncTable.seed) or 1) % 2147483647
+    local rnd = math.floor(tonumber(gGlobalSyncTable.roundId) or 1)
+    local t   = (get_time and math.floor(get_time())) or 0
+    local mix = (cur * 48271 + rnd * 7919 + t * 131 + 12345) % 2147483647
+    if mix <= 0 then mix = 987654321 end
+    return mix
+end
+
+-- ============================================================
+-- TRANSICIONES HUB <-> SEMILLA (SOLO HOST)
+-- ============================================================
+function M.start_seed(customSeed)
+    if not network_is_server() then return false end
+    gGlobalSyncTable.inHub      = false
+    gGlobalSyncTable.seed       = customSeed or generate_random_seed()
+    gGlobalSyncTable.roundId    = (gGlobalSyncTable.roundId or 0) + 1
+    gGlobalSyncTable.worldTick  = 0
+    gGlobalSyncTable.timerTicks = gGlobalSyncTable.timerActive and (gGlobalSyncTable.timerLimit or 0) or 0
+    return true
+end
+
+function M.return_to_hub()
+    if not network_is_server() then return false end
+    gGlobalSyncTable.inHub       = true
+    gGlobalSyncTable.timerActive = false
+    gGlobalSyncTable.timerTicks  = 0
+    gGlobalSyncTable.roundId     = (gGlobalSyncTable.roundId or 0) + 1
+    gGlobalSyncTable.worldTick   = 0
+    return true
+end
+
+function M.enter_seed_from_journal(seed)
+    local s = math.floor(tonumber(seed) or 0)
+    if s <= 0 then return false end
+    if not network_is_server() then
+        djui_chat_message_create("\\#FF6666\\Solo el Host puede cambiar la semilla de la sala.")
+        return false
+    end
+
+    local hasSeal = Storage.has_mastery(s)
+    if hasSeal then
+        djui_chat_message_create("\\#77FFAA\\Reingresando gratis con Sello de Semilla #" .. tostring(s) .. "...")
+        return M.start_seed(s)
+    end
+
+    if gGlobalSyncTable.debugMode then
+        djui_chat_message_create("\\#66CCFF\\Reingresando a semilla incompleta #" .. tostring(s) .. " (Debug Fase 3)...")
+        return M.start_seed(s)
+    end
+
+    djui_chat_message_create("\\#FFCC66\\Semilla sin Sello: el canje con Tickets se habilita en Fase 4 (activa /debug on para probar).")
+    return false
+end
+
+local function record_departure_reveal()
+    if not lastPlayedWasSeed or not lastPlayedSeed then return end
+
+    local s = lastPlayedSeed
+    local bTag = (WorldGen.currentBiome and WorldGen.currentBiome.tag) or "SEMILLA"
+    local topo = tostring(WorldGen.currentTopology or ""):upper()
+    local got, total, mastery
+
+    if lastPlayedOverride then
+        got     = WorldGen.get_current_seed_star_count(s)
+        total   = WorldGen.targetStarCount or 3
+        mastery = WorldGen.has_current_mastery(s)
+    else
+        Storage.mark_seed_revealed(s)
+        local sum = Storage.get_seed_summary(s)
+        if sum then
+            got     = sum.starsGot
+            total   = (sum.targetStars and sum.targetStars > 0) and sum.targetStars or (WorldGen.targetStarCount or 3)
+            mastery = sum.mastery
+            local bObj = Biomes.resolve(sum.biome)
+            if bObj then bTag = bObj.tag end
+            if sum.topology and sum.topology ~= "" then topo = sum.topology:upper() end
+        else
+            got     = WorldGen.get_current_seed_star_count(s)
+            total   = WorldGen.targetStarCount or 3
+            mastery = WorldGen.has_current_mastery(s)
+        end
+    end
+
+    local missing = math.max(0, total - got)
+    M.lastExtractionSummary = {
+        seed        = s,
+        biomeTag    = bTag,
+        topology    = topo,
+        starsGot    = got,
+        targetStars = total,
+        missing     = missing,
+        mastery     = mastery,
+        isDebug     = lastPlayedOverride,
+    }
+    M.extractionTimer = 240
+
+    if mastery then
+        djui_chat_message_create(string.format("\\#77FFAA\\[DIARIO] Semilla #%d (%s): %d/%d estrellas — SELLADA.", s, bTag, got, total))
+    else
+        djui_chat_message_create(string.format("\\#FFD966\\[DIARIO] Semilla #%d (%s): %d/%d estrellas — faltan %d.", s, bTag, got, total, missing))
+    end
+end
+
+local function begin_deferred_rebuild()
+    record_departure_reveal()
+
+    dialogueCamTarget     = nil
+    pendingDialogueAction = nil
+    previewWasActive      = false
+    if Archetypes then Archetypes.stop_boss_music() end
+    if M.uiCallbacks.closeAllMenus then
+        M.uiCallbacks.closeAllMenus()
+    end
+
+    localRoundId      = gGlobalSyncTable.roundId or 1
+    spawned100Star    = false
+    spawnedRedStar    = false
+    spawnedSecretStar = false
+    spawnedMasterStar = false
+    Objects.worldTick = gGlobalSyncTable.worldTick or 0
+
+    WorldGen.clear_level()
+
+    local m = gMarioStates[0]
+    m.numCoins = 0
+    clear_active_caps(m)
+    M.teleport_to_spawn(m)
+
+    pendingRebuildFrames = 2
+end
+
+local function finish_deferred_rebuild()
+    local m = gMarioStates[0]
+    m.numCoins = 0
+    clear_active_caps(m)
+    M.teleport_to_spawn(m)
+
+    if Net.is_in_hub() then
+        lastPlayedWasSeed  = false
+        lastPlayedSeed     = nil
+        lastPlayedOverride = false
+        WorldGen.killPlaneY = -500
+        if Hub then
+            Hub.build_hub()
+        end
+        M.show_banner("PERIFERIA DEL VACIO - SALA DE ESTAR", 90)
+        return
+    end
+
+    local seed   = gGlobalSyncTable.seed or 1
+    local hostId = Net.get_active_host_id()
+    WorldGen.build_local_world(
+        seed, hostId,
+        gGlobalSyncTable.biomeOverride,
+        gGlobalSyncTable.topoOverride,
+        gGlobalSyncTable.starOverride,
+        gGlobalSyncTable.surfaceOverride,
+        gGlobalSyncTable.waterOverride,
+        {
+            enemiesEnabled = gGlobalSyncTable.enemiesEnabled ~= false,
+            forceCabin     = gGlobalSyncTable.forceCabin == true,
+            forceNpcRole   = gGlobalSyncTable.forceNpcRole or "",
+            archOverride   = gGlobalSyncTable.archOverride or "",
+        }
+    )
+
+    lastPlayedSeed     = seed
+    lastPlayedWasSeed  = true
+    lastPlayedOverride = WorldGen.is_override_active()
+    M.extractionTimer  = 0
+
+    if network_is_server() and gNetworkPlayers[0].currAreaSyncValid then
+        WorldGen.build_sync_entities(seed, hostId, gGlobalSyncTable.enemiesEnabled)
+    end
+
+    Net.request_late_join_sync()
+end
+
+-- ============================================================
+-- CALLBACKS DE RECOLECCION NON-STOP Y CIERRE DE DIALOGOS
+-- ============================================================
+local function spawn_dynamic_star_above(m, starId, bannerMsg)
+    local seed = gGlobalSyncTable.seed or 1
+    local already = WorldGen.has_current_star(seed, starId)
+    local model = already and E_MODEL_TRANSPARENT_STAR or E_MODEL_STAR
+    play_sound(SOUND_GENERAL_STAR_APPEARS, m.marioObj.header.gfx.cameraToObject)
+    if bannerMsg then
+        M.show_banner(bannerMsg, 100)
+    end
+    local targetY = m.pos.y + 290
+    spawn_non_sync_object(Objects.id_bhvInfBonusStar, model, m.pos.x, targetY - 150, m.pos.z, function(o)
+        o.oBehParams = starId
+        o.oHomeX = m.pos.x
+        o.oHomeY = targetY
+        o.oHomeZ = m.pos.z
+        Objects.track_local_obj(o, "star")
+    end)
+end
+
+-- Llamado por ui/hud_menus.lua justo al cerrar la ultima pagina del dialogo
+function M.on_dialogue_closed()
+    local act = pendingDialogueAction
+    pendingDialogueAction = nil
+    dialogueCamTarget     = nil
+
+    local m = gMarioStates[0]
+    if not act or not m then return end
+
+    if act.isBossIntro then
+        if Archetypes then
+            Archetypes.start_boss_fight()
+            Net.broadcast_archetype_event("boss_start", 0, 0)
+            M.show_banner("COMBATE CONTRA " .. string.upper(tostring(act.bossName or "SOBERANO")) .. "!", 95)
+        end
+        return
+    end
+
+    if (act.rewardCoins or 0) > 0 then
+        m.numCoins = m.numCoins + act.rewardCoins
+        play_sound(SOUND_GENERAL_COIN, m.marioObj.header.gfx.cameraToObject)
+    end
+
+    if act.awardStarId then
+        spawn_dynamic_star_above(m, act.awardStarId, "ESTRELLA DE HABITANTE! SALTA POR ELLA")
+        Net.broadcast_npc_event(act.npcId or 0, "star")
+    end
+end
+
+local function try_spawn_master_star(m)
+    local seed = gGlobalSyncTable.seed or 1
+    if spawnedMasterStar then return end
+    if WorldGen.has_current_mastery(seed) then return end
+    if WorldGen.get_current_seed_star_count(seed) < WorldGen.targetStarCount then return end
+
+    spawnedMasterStar = true
+    local theme = Biomes.get_master_theme(WorldGen.currentBiome)
+    Objects.set_master_theme(theme)
+
+    play_sound(SOUND_GENERAL_STAR_APPEARS, m.marioObj.header.gfx.cameraToObject)
+    local mName = (theme and theme.name) and theme.name:upper() or "ESTRELLA MAESTRA"
+    M.show_banner("100% DE LA SEMILLA! APARECE: " .. mName, 130)
+
+    local targetY = m.pos.y + 300
+    spawn_non_sync_object(Objects.id_bhvInfMasterStar, E_MODEL_STAR, m.pos.x, targetY - 170, m.pos.z, function(o)
+        o.oHomeX = m.pos.x
+        o.oHomeY = targetY
+        o.oHomeZ = m.pos.z
+        Objects.track_local_obj(o, "star")
+    end)
+end
+
+local function handle_star_collected(m, starObj, starId, label)
+    local seed = gGlobalSyncTable.seed or 1
+    local isNew = WorldGen.record_current_star(seed, starId)
+
+    play_sound(SOUND_MENU_STAR_SOUND, m.marioObj.header.gfx.cameraToObject)
+    spawn_non_sync_object(id_bhvGoldenCoinSparkles, E_MODEL_SPARKLES, starObj.oPosX, starObj.oPosY, starObj.oPosZ, noop_setup)
+
+    if WorldGen.is_override_active() then
+        if isNew then
+            M.show_banner("ESTRELLA (PRUEBA DEBUG): " .. tostring(label), 95)
+        else
+            M.show_banner("ESTRELLA YA TOMADA EN ESTA PRUEBA", 70)
+        end
+        try_spawn_master_star(m)
+        return
+    end
+
+    if isNew then
+        M.sessionStars = M.sessionStars + 1
+        gPlayerSyncTable[0].stars = Storage.get_total_stars()
+        M.show_banner("ESTRELLA OBTENIDA: " .. tostring(label) .. " (NON-STOP)", 100)
+        Net.broadcast_star_event(starId, label)
+    else
+        M.show_banner("ESTRELLA YA REGISTRADA EN ESTA SEMILLA", 75)
+    end
+
+    try_spawn_master_star(m)
+end
+
+local function check_red_coins_completion(m)
+    if not WorldGen.redCoinStarId or spawnedRedStar then return end
+    local count = Objects.count_collected(Objects.collectedRedCoins)
+    if count >= WorldGen.redCoinTotal then
+        spawnedRedStar = true
+        spawn_dynamic_star_above(m, WorldGen.redCoinStarId, "8 MONEDAS ROJAS! SALTA POR LA ESTRELLA")
+    else
+        M.show_banner(string.format("MONEDAS ROJAS: %d / %d", count, WorldGen.redCoinTotal), 65)
+    end
+end
+
+local function check_secrets_completion(m)
+    if not WorldGen.secretStarId or spawnedSecretStar then return end
+    local count = Objects.count_collected(Objects.collectedSecrets)
+    if count >= WorldGen.secretTotal then
+        spawnedSecretStar = true
+        spawn_dynamic_star_above(m, WorldGen.secretStarId, "5 SECRETOS ENCONTRADOS! SALTA POR LA ESTRELLA")
+    else
+        M.show_banner(string.format("SECRETOS: %d / %d", count, WorldGen.secretTotal), 65)
+    end
+end
+
+local function on_boss_defeated(m, bossRec)
+    if not bossRec or not bossRec.starId then return end
+    local msg = (bossRec.def and bossRec.def.defeatBanner) or "SOBERANO DERROTADO! SALTA POR LA ESTRELLA"
+    spawn_dynamic_star_above(m, bossRec.starId, msg)
+    Net.broadcast_archetype_event("boss_defeat", bossRec.starId, 1)
+end
+
+-- ============================================================
+-- HOOKS PRINCIPALES
+-- ============================================================
+local function on_update()
+    if gNetworkPlayers[0].currLevelNum ~= LEVEL_INF_ARENA then
+        if warpCooldown <= 0 then
+            warp_to_level(LEVEL_INF_ARENA, 1, 1)
+            warpCooldown = 30
+        else
+            warpCooldown = warpCooldown - 1
+        end
+        return
+    end
+
+    if M.bannerTimer > 0 then
+        M.bannerTimer = M.bannerTimer - 1
+    end
+    if M.extractionTimer > 0 then
+        M.extractionTimer = M.extractionTimer - 1
+    end
+
+    if (gGlobalSyncTable.roundId or 1) ~= localRoundId then
+        begin_deferred_rebuild()
+        return
+    end
+
+    if pendingRebuildFrames > 0 then
+        pendingRebuildFrames = pendingRebuildFrames - 1
+        M.teleport_to_spawn(gMarioStates[0])
+        if pendingRebuildFrames == 0 then
+            finish_deferred_rebuild()
+        end
+        return
+    end
+
+    if (not Net.is_in_hub()) and network_is_server() and (not WorldGen.syncEntitiesBuilt) and gNetworkPlayers[0].currAreaSyncValid then
+        WorldGen.build_sync_entities(gGlobalSyncTable.seed or 1, Net.get_active_host_id(), gGlobalSyncTable.enemiesEnabled)
+    end
+
+    if network_is_server() then
+        gGlobalSyncTable.worldTick = (gGlobalSyncTable.worldTick or 0) + 1
+
+        if (not Net.is_in_hub()) and gGlobalSyncTable.timerActive and (gGlobalSyncTable.timerTicks or 0) > 0 then
+            gGlobalSyncTable.timerTicks = gGlobalSyncTable.timerTicks - 1
+            if gGlobalSyncTable.timerTicks <= 0 then
+                gGlobalSyncTable.timerActive = false
+                djui_chat_message_create("\\#FF7755\\Tiempo agotado! Regresando a la Sala de Estar...")
+                M.return_to_hub()
+            end
+        end
+    end
+
+    local serverTick = gGlobalSyncTable.worldTick or 0
+    if math.abs(serverTick - Objects.worldTick) > 3 then
+        Objects.worldTick = serverTick
+    else
+        Objects.worldTick = Objects.worldTick + 1
+    end
+
+    if not Net.is_in_hub() then
+        Objects.ensure_vanilla_cap_boxes_active()
+        Objects.tick_local_timers()
+    end
+end
+
+local function on_level_init()
+    if gNetworkPlayers[0].currLevelNum == LEVEL_INF_ARENA then
+        localRoundId         = -1
+        pendingRebuildFrames = 0
+        WorldGen.syncEntitiesBuilt = false
+    end
+end
+
+local function handle_player_fall_or_ko(m)
+    if Net.is_in_hub() then
+        M.teleport_to_spawn(m)
+        return
+    end
+    play_sound(SOUND_MARIO_WAAAOOOW, m.marioObj.header.gfx.cameraToObject)
+    M.localLives = math.max(0, M.localLives - 1)
+    if M.localLives <= 0 then
+        M.localLives = 4
+        M.show_banner("0 VIDAS - REGRESO AL INICIO (VIDAS RESTAURADAS A 4)", 90)
+    end
+    M.teleport_to_spawn(m)
+end
+
+local function on_before_mario_update(m)
+    if m.playerIndex ~= 0 then return end
+    if gNetworkPlayers[0].currLevelNum ~= LEVEL_INF_ARENA then return end
+    if pendingRebuildFrames > 0 then return end
+
+    -- 1) Captura de entrada para Diario / Dialogos
+    if M.uiCallbacks.handleMenuInput then
+        local consumed = M.uiCallbacks.handleMenuInput(m)
+        if consumed then
+            m.controller.stickX        = 0
+            m.controller.stickY        = 0
+            m.controller.stickMag      = 0
+            m.controller.buttonPressed = 0
+            m.controller.buttonDown    = 0
+            m.forwardVel = 0
+            m.vel.x      = 0
+            m.vel.z      = 0
+            if dialogueCamTarget then
+                update_dialogue_camera(m, dialogueCamTarget)
+            end
+            return
+        end
+    end
+
+    -- 2) Muestra de camara de 1.5s del Interruptor Temporal (mantiene a Mario firme)
+    if Objects.activePreview and Objects.activePreview.ticks > 0 then
+        previewWasActive = true
+        m.controller.stickX        = 0
+        m.controller.stickY        = 0
+        m.controller.stickMag      = 0
+        m.controller.buttonPressed = 0
+        m.controller.buttonDown    = 0
+        m.forwardVel = 0
+        m.vel.x      = 0
+        m.vel.z      = 0
+        update_preview_camera(m, Objects.activePreview)
+        return
+    elseif previewWasActive then
+        previewWasActive = false
+        reset_player_camera(m)
+    end
+
+    -- 3) Intercepcion de [B] para NPCs, Atril y Portales ANTES de que Mario lance punetazo
+    if ((m.controller.buttonPressed & B_BUTTON) ~= 0) and (not is_in_cannon_state(m)) then
+        local item = Objects.get_best_interactable()
+        if item then
+            m.controller.buttonPressed = m.controller.buttonPressed & ~B_BUTTON
+            m.controller.buttonDown    = m.controller.buttonDown & ~B_BUTTON
+            m.controller.stickX        = 0
+            m.controller.stickY        = 0
+            m.controller.stickMag      = 0
+            if item.kind == "npc" then
+                face_mario_toward(m, item.obj)
+            end
+            Objects.trigger_interactable(m, item)
+            return
+        end
+    end
+
+    if Net.is_in_hub() then
+        m.health = 0x880
+        m.hurtCounter = 0
+        return
+    end
+
+    local projectedHealth = m.health - (m.hurtCounter * 0x40)
+    if m.health <= 0x100 or (m.hurtCounter > 0 and projectedHealth <= 0x100) or is_death_action(m.action) then
+        handle_player_fall_or_ko(m)
+        return
+    end
+end
+
+local function on_mario_update(m)
+    if m.playerIndex ~= 0 then return end
+    if gNetworkPlayers[0].currLevelNum ~= LEVEL_INF_ARENA then return end
+    if pendingRebuildFrames > 0 then return end
+
+    if Net.is_in_hub() then
+        if m.pos.y < -400 then
+            M.teleport_to_spawn(m)
+        end
+        return
+    end
+
+    -- Zonas de viento fuerte (Metal Cap)
+    Objects.update_wind_zones(m)
+
+    local seed = gGlobalSyncTable.seed or 1
+    if m.numCoins >= 100 and not spawned100Star and not WorldGen.has_current_star(seed, WorldGen.coinStarId) then
+        spawned100Star = true
+        spawn_dynamic_star_above(m, WorldGen.coinStarId, "100 MONEDAS! SALTA POR LA ESTRELLA")
+    end
+
+    -- Disparo de dialogo introductorio del Soberano al subir al Bastion
+    if Archetypes and (not Objects.interactionLocked) and (not is_in_cannon_state(m)) then
+        local bossDlg = Archetypes.check_boss_intro_trigger(m)
+        if bossDlg then
+            face_mario_toward(m, bossDlg.targetObj)
+            dialogueCamTarget = bossDlg.targetObj
+            pendingDialogueAction = {
+                isBossIntro = true,
+                bossName    = bossDlg.speaker,
+            }
+            if M.uiCallbacks.openDialogue then
+                M.uiCallbacks.openDialogue(bossDlg)
+            else
+                M.on_dialogue_closed()
+            end
+            return
+        end
+    end
+
+    -- Vigilar mini-jefe vanilla y suprimir estrellas vanilla 0..5
+    if Archetypes then
+        Archetypes.update_boss_watch(m, on_boss_defeated)
+    end
+
+    if m.pos.y < WorldGen.killPlaneY or m.health <= 0x100 or is_death_action(m.action) then
+        handle_player_fall_or_ko(m)
+        return
+    end
+
+    -- Proteger camara de Canon vanilla, dialogos y muestra de 1.5s
+    if (not is_in_cannon_state(m)) and (not dialogueCamTarget) and (not Objects.activePreview) then
+        if m.area and m.area.camera and m.area.camera.cutscene ~= 0 then
+            reset_player_camera(m)
+        end
+    end
+end
+
+local function on_death(m)
+    if m.playerIndex == 0 and gNetworkPlayers[0].currLevelNum == LEVEL_INF_ARENA then
+        if pendingRebuildFrames > 0 then
+            M.teleport_to_spawn(m)
+            return false
+        end
+        handle_player_fall_or_ko(m)
+        return false
+    end
+    return true
+end
+
+-- ============================================================
+-- COMANDOS CORTOS DE HOST Y DEBUG
+-- ============================================================
+local function require_host()
+    if not network_is_server() then
+        djui_chat_message_create("\\#FF6666\\Solo el Host puede usar este comando.")
+        return false
+    end
+    return true
+end
+
+local function require_debug()
+    if not gGlobalSyncTable.debugMode then
+        djui_chat_message_create("\\#FFAA55\\Modo debug desactivado. Usa /debug on (Host).")
+        return false
+    end
+    return true
+end
+
+local function register_commands()
+    hook_chat_command("hub", "- Regresa a la Sala de Estar / Hub (Host)", function(_)
+        if not require_host() then return true end
+        djui_chat_message_create("\\#66CCFF\\Regresando a la Sala de Estar...")
+        M.return_to_hub()
+        return true
+    end)
+
+    local function cmd_journal(_)
+        if M.uiCallbacks.toggleJournal then
+            M.uiCallbacks.toggleJournal()
+        else
+            djui_chat_message_create("\\#FFAA55\\Interfaz del Diario no inicializada.")
+        end
+        return true
+    end
+    hook_chat_command("journal", "- Abre o cierra el Diario de Semillas", cmd_journal)
+    hook_chat_command("diario",  "- Abre o cierra el Diario de Semillas", cmd_journal)
+
+    hook_chat_command("seed", "<semilla> - Carga una semilla especifica (Host)", function(msg)
+        if not require_host() then return true end
+        local parsed = PRNGMod.parse_seed_input(msg)
+        if not parsed then
+            djui_chat_message_create("Uso: /seed <num|texto>  (Actual: " .. tostring(gGlobalSyncTable.seed) .. ")")
+            return true
+        end
+        djui_chat_message_create("\\#66CCFF\\Cargando semilla: " .. tostring(parsed))
+        M.start_seed(parsed)
+        return true
+    end)
+
+    hook_chat_command("next", "- Genera nueva semilla aleatoria (Host)", function(_)
+        if not require_host() then return true end
+        M.start_seed(nil)
+        djui_chat_message_create("\\#66CCFF\\Generando nueva semilla aleatoria...")
+        return true
+    end)
+
+    hook_chat_command("arch", "<wing|metal|vanish|cannon|timed|boss|auto> - Fuerza arquetipo [Debug]", function(msg)
+        if not require_host() or not require_debug() then return true end
+        local arg = (msg or ""):lower():match("^%s*(.-)%s*$")
+        if arg == "" then
+            djui_chat_message_create("Arquetipo forzado: " .. tostring(gGlobalSyncTable.archOverride ~= "" and gGlobalSyncTable.archOverride or "auto")
+                .. " | Uso: /arch <wing|metal|vanish|cannon|timed|boss|auto>")
+            return true
+        end
+        if arg == "auto" or arg == "reset" or arg == "none" then
+            gGlobalSyncTable.archOverride = ""
+            djui_chat_message_create("\\#66CCFF\\Arquetipo en modo AUTO.")
+            if not Net.is_in_hub() then M.start_seed(gGlobalSyncTable.seed) end
+            return true
+        end
+        local resolved = Archetypes and Archetypes.resolve_override(arg) or nil
+        if not resolved then
+            djui_chat_message_create("\\#FF6666\\Desconocido. Usa: wing, metal, vanish, cannon, timed, boss o auto.")
+            return true
+        end
+        gGlobalSyncTable.archOverride = resolved
+        djui_chat_message_create("\\#55FF88\\Arquetipo forzado: " .. resolved:upper())
+        M.start_seed(Net.is_in_hub() and nil or gGlobalSyncTable.seed)
+        return true
+    end)
+
+    hook_chat_command("biome", "<id|auto> [new] - Fuerza bioma (" .. Biomes.list_ids() .. ") [Debug]", function(msg)
+        if not require_host() or not require_debug() then return true end
+        local trimmed = (msg or ""):lower():match("^%s*(.-)%s*$")
+        local arg, mode = trimmed:match("^(%S+)%s*(%S*)$")
+        arg = arg or ""
+        if arg == "" then
+            djui_chat_message_create("Biomas: " .. Biomes.list_ids() .. " | auto (Actual: " .. tostring(gGlobalSyncTable.biomeOverride ~= "" and gGlobalSyncTable.biomeOverride or "auto") .. ")")
+            return true
+        end
+        if arg == "auto" or arg == "reset" then
+            gGlobalSyncTable.biomeOverride = ""
+            djui_chat_message_create("\\#66CCFF\\Bioma en modo AUTO.")
+            if not Net.is_in_hub() then M.start_seed(mode == "new" and nil or gGlobalSyncTable.seed) end
+            return true
+        end
+        local b = Biomes.resolve(arg)
+        if not b then
+            djui_chat_message_create("\\#FF6666\\Bioma desconocido. Disponibles: " .. Biomes.list_ids())
+            return true
+        end
+        gGlobalSyncTable.biomeOverride = b.id
+        djui_chat_message_create("\\#55FF88\\Bioma forzado: " .. b.tag .. " \\#AAAAAA\\(estrellas aisladas del guardado real)")
+        M.start_seed(mode == "new" and nil or gGlobalSyncTable.seed)
+        return true
+    end)
+
+    hook_chat_command("stars", "<3..15|auto> - Fuerza cantidad de estrellas de prueba [Debug]", function(msg)
+        if not require_host() or not require_debug() then return true end
+        local arg = (msg or ""):lower():match("^%s*(.-)%s*$")
+        if arg == "" then
+            djui_chat_message_create(string.format("Estrellas actuales: %d (Override: %s) | Uso: /stars <3..15|auto>",
+                WorldGen.targetStarCount, tostring((gGlobalSyncTable.starOverride or 0) > 0 and gGlobalSyncTable.starOverride or "auto")))
+            return true
+        end
+        if arg == "auto" or arg == "reset" or arg == "0" then
+            gGlobalSyncTable.starOverride = 0
+            djui_chat_message_create("\\#66CCFF\\Cantidad de estrellas en modo AUTO.")
+            if not Net.is_in_hub() then M.start_seed(gGlobalSyncTable.seed) end
+            return true
+        end
+        local n = math.floor(tonumber(arg) or 0)
+        if n < 3 or n > 15 then
+            djui_chat_message_create("\\#FF6666\\Valor fuera de rango. Usa un numero entre 3 y 15, o 'auto'.")
+            return true
+        end
+        gGlobalSyncTable.starOverride = n
+        djui_chat_message_create("\\#55FF88\\Estrellas forzadas a " .. tostring(n))
+        M.start_seed(gGlobalSyncTable.seed)
+        return true
+    end)
+
+    hook_chat_command("topo", "<id|auto> [new] - Fuerza topologia (" .. Topos.list_ids() .. ") [Debug]", function(msg)
+        if not require_host() or not require_debug() then return true end
+        local trimmed = (msg or ""):lower():match("^%s*(.-)%s*$")
+        local arg, mode = trimmed:match("^(%S+)%s*(%S*)$")
+        arg = arg or ""
+        if arg == "" then
+            djui_chat_message_create("Topologias: " .. Topos.list_ids() .. " | auto (Actual: " .. tostring(gGlobalSyncTable.topoOverride ~= "" and gGlobalSyncTable.topoOverride or "auto") .. ")")
+            return true
+        end
+        if arg == "auto" or arg == "reset" then
+            gGlobalSyncTable.topoOverride = ""
+            djui_chat_message_create("\\#66CCFF\\Topologia en modo AUTO.")
+            if not Net.is_in_hub() then M.start_seed(mode == "new" and nil or gGlobalSyncTable.seed) end
+            return true
+        end
+        local t = Topos.resolve(arg)
+        if not t then
+            djui_chat_message_create("\\#FF6666\\Topologia desconocida. Disponibles: " .. Topos.list_ids())
+            return true
+        end
+        gGlobalSyncTable.topoOverride = t
+        djui_chat_message_create("\\#55FF88\\Topologia forzada: " .. t:upper())
+        M.start_seed(mode == "new" and nil or gGlobalSyncTable.seed)
+        return true
+    end)
+
+    hook_chat_command("npc", "<ermitano|incursor|reclamador|testigo|auto> - Fuerza rol NPC [Debug]", function(msg)
+        if not require_host() or not require_debug() then return true end
+        local arg = (msg or ""):lower():match("^%s*(.-)%s*$")
+        if arg == "" then
+            djui_chat_message_create("Rol NPC actual: " .. tostring(gGlobalSyncTable.forceNpcRole ~= "" and gGlobalSyncTable.forceNpcRole or "auto")
+                .. " | Uso: /npc <ermitano|incursor|reclamador|testigo|auto>")
+            return true
+        end
+        if arg == "auto" or arg == "reset" or arg == "none" then
+            gGlobalSyncTable.forceNpcRole = ""
+            djui_chat_message_create("\\#66CCFF\\Rol NPC en modo AUTO.")
+            if not Net.is_in_hub() then M.start_seed(gGlobalSyncTable.seed) end
+            return true
+        end
+        local role = Npcs and Npcs.resolve_role(arg) or nil
+        if not role then
+            djui_chat_message_create("\\#FF6666\\Rol desconocido. Usa: ermitano, incursor, reclamador, testigo o auto.")
+            return true
+        end
+        gGlobalSyncTable.forceNpcRole = role
+        djui_chat_message_create("\\#55FF88\\Rol NPC forzado a: " .. role:upper())
+        if not Net.is_in_hub() then M.start_seed(gGlobalSyncTable.seed) end
+        return true
+    end)
+
+    hook_chat_command("cabin", "[on|off] - Fuerza Casa Rustica del Ermitano [Debug]", function(msg)
+        if not require_host() or not require_debug() then return true end
+        local arg = (msg or ""):lower():match("^%s*(.-)%s*$")
+        if arg == "on" or arg == "1" or arg == "si" then
+            gGlobalSyncTable.forceCabin = true
+        elseif arg == "off" or arg == "0" or arg == "no" then
+            gGlobalSyncTable.forceCabin = false
+        else
+            gGlobalSyncTable.forceCabin = not gGlobalSyncTable.forceCabin
+        end
+        djui_chat_message_create("Casa Rustica forzada: " .. (gGlobalSyncTable.forceCabin and "\\#55FF88\\ON" or "\\#FF6666\\OFF"))
+        if not Net.is_in_hub() then M.start_seed(gGlobalSyncTable.seed) end
+        return true
+    end)
+
+    hook_chat_command("surface", "<default|ice|sand|lava|auto> - Prueba colisiones y materiales [Debug]", function(msg)
+        if not require_host() or not require_debug() then return true end
+        local arg = (msg or ""):lower():match("^%s*(.-)%s*$")
+        if arg == "" then
+            djui_chat_message_create("Superficie actual: " .. Objects.surface_name(WorldGen.currentSurface):upper()
+                .. " | Uso: /surface <default|ice|sand|lava|auto>")
+            return true
+        end
+        if arg == "auto" or arg == "reset" then
+            gGlobalSyncTable.surfaceOverride = ""
+            djui_chat_message_create("\\#66CCFF\\Superficie fisica en modo AUTO.")
+            if not Net.is_in_hub() then M.start_seed(gGlobalSyncTable.seed) end
+            return true
+        end
+        local code = Objects.resolve_surface_code(arg)
+        if code == nil then
+            djui_chat_message_create("\\#FF6666\\Superficie desconocida. Usa: default, ice, sand, lava o auto.")
+            return true
+        end
+        gGlobalSyncTable.surfaceOverride = Objects.surface_name(code)
+        djui_chat_message_create("\\#55FF88\\Superficie forzada: " .. Objects.surface_name(code):upper())
+        if not Net.is_in_hub() then M.start_seed(gGlobalSyncTable.seed) end
+        return true
+    end)
+
+    hook_chat_command("water", "<altura|off|auto> - Ajusta COL_WATER_BOX y plano visual [Debug]", function(msg)
+        if not require_host() or not require_debug() then return true end
+        local arg = (msg or ""):lower():match("^%s*(.-)%s*$")
+        if arg == "" then
+            local cur = (WorldGen.currentWaterLevel ~= nil) and ("Y=" .. tostring(WorldGen.currentWaterLevel)) or "SECO"
+            djui_chat_message_create("Agua actual: " .. cur .. " | Uso: /water <-400..400|off|auto>")
+            return true
+        end
+        if arg == "auto" or arg == "reset" then
+            gGlobalSyncTable.waterOverride = ""
+            djui_chat_message_create("\\#66CCFF\\Agua dinamica en modo AUTO.")
+            if not Net.is_in_hub() then M.start_seed(gGlobalSyncTable.seed) end
+            return true
+        end
+        if arg == "off" or arg == "none" then
+            gGlobalSyncTable.waterOverride = "off"
+            djui_chat_message_create("\\#FFCC55\\Agua desactivada para esta prueba.")
+            if not Net.is_in_hub() then M.start_seed(gGlobalSyncTable.seed) end
+            return true
+        end
+        local y = tonumber(arg)
+        if not y then
+            djui_chat_message_create("\\#FF6666\\Valor invalido. Usa un numero (ej. -120), 'off' o 'auto'.")
+            return true
+        end
+        y = PRNGMod.clamp_val(math.floor(y), -2000, 1500)
+        gGlobalSyncTable.waterOverride = tostring(y)
+        djui_chat_message_create("\\#55CCFF\\Cota de agua forzada a Y = " .. tostring(y))
+        if not Net.is_in_hub() then M.start_seed(gGlobalSyncTable.seed) end
+        return true
+    end)
+
+    hook_chat_command("resetseed", "- Borra estrellas guardadas de la semilla actual y recarga [Debug]", function(_)
+        if not require_host() or not require_debug() then return true end
+        local seed = gGlobalSyncTable.seed or 1
+        Storage.clear_seed_progress(seed)
+        WorldGen.clear_debug_stars_for_current(seed)
+        gPlayerSyncTable[0].stars = Storage.get_total_stars()
+        djui_chat_message_create("\\#FFCC55\\Progreso reiniciado para la semilla " .. tostring(seed) .. ".")
+        if not Net.is_in_hub() then M.start_seed(seed) end
+        return true
+    end)
+
+    hook_chat_command("stats", "- Objetos activos, Surface Pool, Arquetipos, NPCs y Doble Semilla", function(_)
+        local rt = Objects.collect_runtime_stats()
+        local hidHex = PRNGMod.format_hex_id(Net.get_active_host_id())
+        local pidHex = PRNGMod.format_hex_id(Storage.get_player_id())
+
+        if Net.is_in_hub() then
+            local js = Storage.get_journal_stats()
+            djui_chat_message_create("\\#FFD700\\=== SM64 ENDLESS RUN :: SALA DE ESTAR (HUB) ===")
+            djui_chat_message_create(string.format("HostID: %s (Local: %s) | Semillas: %d (%d selladas) | Estrellas: %d",
+                hidHex, pidHex, js.totalSeeds, js.sealedSeeds, js.totalStars))
+            djui_chat_message_create(string.format("Objetos: %d | Superficies: %d | Tris: %d act / %d din (+%d arena)",
+                rt.totalActiveObjs, rt.totalSurfaceObjs, rt.activeTrisEst, rt.totalTrisEst, Objects.ARENA_STATIC_TRIS))
+            return true
+        end
+
+        local st     = WorldGen.stats
+        local meta   = WorldGen.activeArchMeta or {}
+        local bTag   = (WorldGen.currentBiome and WorldGen.currentBiome.tag) or "?"
+        local ovTag  = WorldGen.is_override_active() and " [OVERRIDE DEBUG]" or ""
+        local nStats = Npcs and Npcs.get_stats() or {}
+
+        djui_chat_message_create("\\#FFD700\\=== SM64 ENDLESS RUN :: STATS ===" .. ovTag)
+        djui_chat_message_create(string.format("Seed: %s | HostID: %s (Local: %s)", tostring(gGlobalSyncTable.seed), hidHex, pidHex))
+        djui_chat_message_create(string.format("Bioma: %s | Topo: %s | Surf: %s | Agua: %s",
+            bTag, tostring(WorldGen.currentTopology):upper(),
+            Objects.surface_name(WorldGen.currentSurface):upper(),
+            WorldGen.currentWaterLevel ~= nil and ("Y=" .. tostring(WorldGen.currentWaterLevel)) or "SECO"))
+        local gotStars = WorldGen.get_current_seed_star_count(gGlobalSyncTable.seed or 1)
+        local sealTag = WorldGen.has_current_mastery(gGlobalSyncTable.seed or 1) and " [SELLADA]" or ""
+        djui_chat_message_create(string.format("Estrellas: %d/%d%s (T%d | POIs:%d | Arq:%d | Rojas:%s | Sec:%s | 100M:#%d)",
+            gotStars, WorldGen.targetStarCount, sealTag, st.scaleTier, st.physicalStars, st.archetypeStars,
+            WorldGen.redCoinStarId and ("#" .. tostring(WorldGen.redCoinStarId)) or "no",
+            WorldGen.secretStarId and ("#" .. tostring(WorldGen.secretStarId)) or "no",
+            WorldGen.coinStarId))
+        djui_chat_message_create(string.format("Arq -> Gorra:%s(%s) | Canon:%s(%s) | Temp:%s(%s) | Jefe:%s | IntAzul:%d",
+            WorldGen.capStarId and ("#" .. WorldGen.capStarId) or "-", tostring(meta.capVariant or "-"),
+            WorldGen.cannonStarId and ("#" .. WorldGen.cannonStarId) or "-", tostring(meta.cannonVariant or "-"),
+            WorldGen.timedStarId and ("#" .. WorldGen.timedStarId) or "-", tostring(meta.timedVariant or "-"),
+            meta.bossName or "-", meta.blueSwitchCnt or 0))
+        djui_chat_message_create(string.format("NPCs: %d (Casa: %s | Mods ext: %d) | Objetos: %d | Tris: %d/%d",
+            nStats.total or 0, (nStats.hasCabin and "SI" or "NO"), nStats.externalPoolCount or 0,
+            rt.totalActiveObjs, rt.activeTrisEst, rt.totalTrisEst))
+        djui_chat_message_create(string.format("Monedas -> Ruta:%d | Expl:%d | Azules:%d | Cajas:%d | Total:%d",
+            st.mainPathCoins, st.detourCoins, st.blueCoinValue, st.boxCoins, st.totalCoins))
+        return true
+    end)
+
+    hook_chat_command("hostid", "[valor|reset] - Prueba Doble Semilla cambiando Host_ID [Debug]", function(msg)
+        if not require_host() or not require_debug() then return true end
+        local arg = (msg or ""):match("^%s*(.-)%s*$")
+        if arg == "" then
+            djui_chat_message_create("Host_ID activo: " .. PRNGMod.format_hex_id(Net.get_active_host_id()) .. " | Uso: /hostid <texto|reset>")
+            return true
+        end
+        if arg:lower() == "reset" then
+            Net.set_host_id_override(Storage.get_player_id())
+        else
+            Net.set_host_id_override(PRNGMod.parse_seed_input(arg))
+        end
+        djui_chat_message_create("\\#AA88FF\\Host_ID activo cambiado a: " .. PRNGMod.format_hex_id(Net.get_active_host_id()) .. " (reconstruyendo)")
+        return true
+    end)
+
+    hook_chat_command("enemies", "[on|off] - Activa/desactiva enemigos vanilla (Host)", function(msg)
+        if not require_host() then return true end
+        local arg = (msg or ""):lower():match("^%s*(.-)%s*$")
+        if arg == "on" or arg == "1" or arg == "si" then
+            gGlobalSyncTable.enemiesEnabled = true
+        elseif arg == "off" or arg == "0" or arg == "no" then
+            gGlobalSyncTable.enemiesEnabled = false
+        else
+            gGlobalSyncTable.enemiesEnabled = not gGlobalSyncTable.enemiesEnabled
+        end
+        local lbl = gGlobalSyncTable.enemiesEnabled and "\\#55FF55\\ON" or "\\#FF6666\\OFF"
+        djui_chat_message_create("Enemigos vanilla: " .. lbl .. "\\#FFFFFF\\ (usa /next o /seed para aplicar).")
+        return true
+    end)
+
+    hook_chat_command("timer", "[seg|off] - Cronometro global de prueba [Debug]", function(msg)
+        if not require_host() or not require_debug() then return true end
+        local arg = (msg or ""):lower():match("^%s*(.-)%s*$")
+        if arg == "off" or arg == "0" then
+            gGlobalSyncTable.timerActive = false
+            gGlobalSyncTable.timerTicks  = 0
+            djui_chat_message_create("\\#66CCFF\\Cronometro desactivado.")
+            return true
+        end
+        local secs = tonumber(arg) or 120
+        secs = PRNGMod.clamp_val(math.floor(secs), 15, 1800)
+        gGlobalSyncTable.timerLimit  = secs * 30
+        gGlobalSyncTable.timerTicks  = secs * 30
+        gGlobalSyncTable.timerActive = true
+        djui_chat_message_create("\\#FFCC55\\Cronometro activado: " .. tostring(secs) .. "s.")
+        return true
+    end)
+
+    hook_chat_command("debug", "[on|off] - Alterna overlay y modo debug", function(msg)
+        local arg = (msg or ""):lower():match("^%s*(.-)%s*$")
+        if network_is_server() and (arg == "on" or arg == "off") then
+            gGlobalSyncTable.debugMode = (arg == "on")
+            M.localDebugHud = gGlobalSyncTable.debugMode
+        else
+            M.localDebugHud = not M.localDebugHud
+        end
+        djui_chat_message_create("Debug HUD: " .. (M.localDebugHud and "\\#55FF55\\ON" or "\\#FF6666\\OFF"))
+        return true
+    end)
+end
+
+-- ============================================================
+-- INICIALIZACION Y CONEXION DE CALLBACKS
+-- ============================================================
+function M.init(prngModule, storageModule, netModule, objectsModule, biomesModule, toposModule, worldGenModule, archetypesModule, npcsModule, hubModule)
+    PRNGMod    = prngModule
+    Storage    = storageModule
+    Net        = netModule
+    Objects    = objectsModule
+    Biomes     = biomesModule
+    Topos      = toposModule
+    WorldGen   = worldGenModule
+    Archetypes = archetypesModule
+    Npcs       = npcsModule
+    Hub        = hubModule
+
+    gPlayerSyncTable[0].stars = Storage.get_total_stars()
+
+    -- Coleccionables base
+    Objects.callbacks.onCoinTouch = function(_, _, cid)
+        Net.broadcast_coin_collected(cid)
+    end
+
+    Objects.callbacks.onRedCoinTouch = function(m, _, rid, _)
+        Net.broadcast_red_coin(rid)
+        check_red_coins_completion(m)
+    end
+
+    Objects.callbacks.onSecretTouch = function(m, _, sid, _)
+        Net.broadcast_secret(sid)
+        check_secrets_completion(m)
+    end
+
+    Objects.callbacks.onStarTouch = function(m, starObj, starId)
+        handle_star_collected(m, starObj, starId, WorldGen.get_star_label(starId))
+    end
+
+    Objects.callbacks.onBonusStarTouch = function(m, starObj, starId)
+        local sid = (starId and starId > 0) and starId or WorldGen.coinStarId
+        handle_star_collected(m, starObj, sid, WorldGen.get_star_label(sid))
+    end
+
+    Objects.callbacks.onMasterStarTouch = function(m, starObj)
+        local seed = gGlobalSyncTable.seed or 1
+        local isNew = WorldGen.record_current_mastery(seed)
+        local theme = Biomes.get_master_theme(WorldGen.currentBiome)
+        local mName = (theme and theme.name) or "Estrella Maestra"
+
+        play_sound(SOUND_MENU_STAR_SOUND, m.marioObj.header.gfx.cameraToObject)
+        spawn_non_sync_object(id_bhvGoldenCoinSparkles, E_MODEL_SPARKLES, starObj.oPosX, starObj.oPosY, starObj.oPosZ, noop_setup)
+        if WorldGen.is_override_active() then
+            M.show_banner(mName:upper() .. " (PRUEBA DEBUG COMPLETADA)", 120)
+            return
+        end
+        if isNew then
+            gPlayerSyncTable[0].stars = Storage.get_total_stars()
+            M.show_banner(string.format("SELLO OBTENIDO: %s (%d / %d)", mName:upper(), WorldGen.targetStarCount, WorldGen.targetStarCount), 135)
+            Net.broadcast_star_event(0, mName .. " (Sello)")
+        else
+            M.show_banner("SEMILLA YA SELLADA", 85)
+        end
+    end
+
+    -- Interruptor Temporal local
+    Objects.callbacks.onTimedSwitchPress = function(_, _, switchId, durTicks, _)
+        M.show_banner("INTERRUPTOR TEMPORAL! PREPARATE PARA CORRER", 90)
+        Net.broadcast_archetype_event("timed_switch", switchId, durTicks)
+    end
+
+    -- Portales del Hub y Salida Voluntaria
+    Objects.callbacks.onPortalUse = function(_, _, kind, param)
+        if kind == Objects.PORTAL_HUB_PAINTING then
+            if network_is_server() then
+                M.start_seed(param)
+            else
+                djui_chat_message_create("\\#FFCC66\\Solo el Host puede entrar a una nueva semilla desde el Cuadro.")
+            end
+        elseif kind == Objects.PORTAL_SEED_EXIT then
+            if network_is_server() then
+                M.return_to_hub()
+            else
+                djui_chat_message_create("\\#FFCC66\\Solo el Host puede regresar la sala a la Sala de Estar.")
+            end
+        end
+    end
+
+    -- Atril del Diario en el Hub
+    Objects.callbacks.onTerminalUse = function(_, _, kind)
+        if kind == Objects.TERM_JOURNAL and M.uiCallbacks.openJournal then
+            M.uiCallbacks.openJournal()
+        end
+    end
+
+    -- NPCs de la Periferia: recompensa diferida hasta cerrar el dialogo
+    Objects.callbacks.onNpcInteract = function(m, npcObj, npcId, actionKind)
+        if not Npcs then return end
+        local seed = gGlobalSyncTable.seed or 1
+        local runtimeCtx = {
+            seedStarsGot = WorldGen.get_current_seed_star_count(seed),
+            hasStarFn    = function(sid) return WorldGen.has_current_star(seed, sid) end,
+        }
+        local res = Npcs.interact(m, npcId, actionKind, runtimeCtx)
+        if not res then return end
+
+        face_mario_toward(m, npcObj)
+        dialogueCamTarget = npcObj
+        pendingDialogueAction = {
+            npcId       = npcId,
+            awardStarId = res.awardStarId,
+            rewardCoins = res.rewardCoins or 0,
+        }
+
+        if M.uiCallbacks.openDialogue then
+            M.uiCallbacks.openDialogue(res)
+        else
+            M.on_dialogue_closed()
+        end
+    end
+
+    -- Paquetes de red (estado mutable exclusivamente)
+    Net.on_packet(Net.PKT_COIN, function(data)
+        if data.round == gGlobalSyncTable.roundId and data.cid then
+            Objects.collectedCoins[data.cid] = true
+        end
+    end)
+
+    Net.on_packet(Net.PKT_RED_COIN, function(data)
+        if data.round == gGlobalSyncTable.roundId and data.rid then
+            Objects.collectedRedCoins[data.rid] = true
+            check_red_coins_completion(gMarioStates[0])
+        end
+    end)
+
+    Net.on_packet(Net.PKT_SECRET, function(data)
+        if data.round == gGlobalSyncTable.roundId and data.sid then
+            Objects.collectedSecrets[data.sid] = true
+            check_secrets_completion(gMarioStates[0])
+        end
+    end)
+
+    Net.on_packet(Net.PKT_STAR_EVENT, function(data)
+        local lidx = network_local_index_from_global(data.gidx)
+        if lidx >= 0 and gNetworkPlayers[lidx] then
+            djui_chat_message_create("\\#FFD700\\" .. gNetworkPlayers[lidx].name .. " recolecto: " .. tostring(data.label))
+        end
+    end)
+
+    Net.on_packet(Net.PKT_ARCHETYPE_EVENT, function(data)
+        if data.round ~= gGlobalSyncTable.roundId then return end
+        if data.kind == "timed_switch" then
+            Objects.activate_timed_switch(data.id, data.val, "ESTRELLA TEMPORAL", 0, 45)
+        elseif data.kind == "boss_start" and Archetypes then
+            Archetypes.start_boss_fight()
+        elseif data.kind == "boss_defeat" and Archetypes then
+            local b = Archetypes.pendingBoss
+            if b and b.phase ~= "defeated" then
+                Archetypes.mark_boss_defeated_remote()
+                spawn_dynamic_star_above(gMarioStates[0], data.id or b.starId, "SOBERANO DERROTADO! SALTA POR LA ESTRELLA")
+            end
+        end
+    end)
+
+    Net.on_packet(Net.PKT_SYNC_REQ, function(data)
+        if network_is_server() and data.gidx then
+            local targetLocal = network_local_index_from_global(data.gidx)
+            Net.send_coin_mask_to(targetLocal, Objects.collectedCoins)
+            Net.send_special_state_to(targetLocal, Objects.collectedRedCoins, Objects.collectedSecrets)
+        end
+    end)
+
+    Net.on_packet(Net.PKT_SYNC_COINS, function(data)
+        if data.round == gGlobalSyncTable.roundId and data.maskStr then
+            for idStr in string.gmatch(data.maskStr, "%d+") do
+                Objects.collectedCoins[tonumber(idStr)] = true
+            end
+        end
+    end)
+
+    Net.on_packet(Net.PKT_SYNC_SPECIALS, function(data)
+        if data.round ~= gGlobalSyncTable.roundId then return end
+        if data.redStr and data.redStr ~= "" then
+            for idStr in string.gmatch(data.redStr, "%d+") do
+                Objects.collectedRedCoins[tonumber(idStr)] = true
+            end
+        end
+        if data.secStr and data.secStr ~= "" then
+            for idStr in string.gmatch(data.secStr, "%d+") do
+                Objects.collectedSecrets[tonumber(idStr)] = true
+            end
+        end
+    end)
+
+    hook_event(HOOK_UPDATE, on_update)
+    hook_event(HOOK_ON_LEVEL_INIT, on_level_init)
+    hook_event(HOOK_BEFORE_MARIO_UPDATE, on_before_mario_update)
+    hook_event(HOOK_MARIO_UPDATE, on_mario_update)
+    hook_event(HOOK_ON_DEATH, on_death)
+
+    register_commands()
+
+    hook_mod_menu_button("Abrir Diario de Semillas", function()
+        if M.uiCallbacks.openJournal then
+            M.uiCallbacks.openJournal()
+        end
+    end)
+
+    if network_is_server() then
+        hook_mod_menu_checkbox("Enemigos Vanilla", true, function(_, val)
+            gGlobalSyncTable.enemiesEnabled = val
+        end)
+        hook_mod_menu_inputbox("Semilla Manual", "", 16, function(_, val)
+            local parsed = PRNGMod.parse_seed_input(val)
+            if parsed then M.start_seed(parsed) end
+        end)
+        hook_mod_menu_button("Nueva Semilla Aleatoria", function()
+            M.start_seed(nil)
+        end)
+        hook_mod_menu_button("Volver a la Sala de Estar (Hub)", function()
+            M.return_to_hub()
+        end)
+    end
+end
+
+return M
