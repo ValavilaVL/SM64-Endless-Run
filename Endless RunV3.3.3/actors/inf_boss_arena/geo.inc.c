@@ -1,0 +1,17 @@
+const GeoLayout inf_boss_arena_geo[] = {
+    GEO_NODE_START(),
+    GEO_OPEN_NODE(),
+        GEO_CULLING_RADIUS(16000),
+        GEO_SWITCH_CASE(3, geo_switch_anim_state),
+        GEO_OPEN_NODE(),
+            GEO_DISPLAY_LIST(LAYER_OPAQUE, inf_boss_arena_stone_dl),
+            GEO_DISPLAY_LIST(LAYER_OPAQUE, inf_boss_arena_lava_dl),
+            GEO_NODE_START(),
+            GEO_OPEN_NODE(),
+                GEO_DISPLAY_LIST(LAYER_OPAQUE, inf_boss_arena_basin_dl),
+                GEO_DISPLAY_LIST(LAYER_TRANSPARENT, inf_boss_arena_water_dl),
+            GEO_CLOSE_NODE(),
+        GEO_CLOSE_NODE(),
+    GEO_CLOSE_NODE(),
+    GEO_END(),
+};

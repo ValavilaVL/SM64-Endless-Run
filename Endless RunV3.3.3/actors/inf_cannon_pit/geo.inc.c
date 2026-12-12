@@ -1,0 +1,15 @@
+const GeoLayout inf_cannon_pit_geo[] = {
+    GEO_NODE_START(),
+    GEO_OPEN_NODE(),
+        GEO_CULLING_RADIUS(8192),
+        GEO_SWITCH_CASE(5, geo_switch_anim_state),
+        GEO_OPEN_NODE(),
+            GEO_DISPLAY_LIST(LAYER_OPAQUE, inf_cannon_pit_grass_dl),
+            GEO_DISPLAY_LIST(LAYER_OPAQUE, inf_cannon_pit_stone_dl),
+            GEO_DISPLAY_LIST(LAYER_OPAQUE, inf_cannon_pit_ice_dl),
+            GEO_DISPLAY_LIST(LAYER_OPAQUE, inf_cannon_pit_sand_dl),
+            GEO_DISPLAY_LIST(LAYER_OPAQUE, inf_cannon_pit_lava_dl),
+        GEO_CLOSE_NODE(),
+    GEO_CLOSE_NODE(),
+    GEO_END(),
+};

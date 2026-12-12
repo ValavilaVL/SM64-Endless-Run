@@ -1,0 +1,15 @@
+const GeoLayout inf_mtn_core_geo[] = {
+    GEO_NODE_START(),
+    GEO_OPEN_NODE(),
+        GEO_CULLING_RADIUS(16000),
+        GEO_SWITCH_CASE(5, geo_switch_anim_state),
+        GEO_OPEN_NODE(),
+            GEO_DISPLAY_LIST(LAYER_OPAQUE, inf_mtn_core_mesh_grass),
+            GEO_DISPLAY_LIST(LAYER_OPAQUE, inf_mtn_core_mesh_stone),
+            GEO_DISPLAY_LIST(LAYER_OPAQUE, inf_mtn_core_mesh_ice),
+            GEO_DISPLAY_LIST(LAYER_OPAQUE, inf_mtn_core_mesh_sand),
+            GEO_DISPLAY_LIST(LAYER_OPAQUE, inf_mtn_core_mesh_lava),
+        GEO_CLOSE_NODE(),
+    GEO_CLOSE_NODE(),
+    GEO_END(),
+};
